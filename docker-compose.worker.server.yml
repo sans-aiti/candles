@@ -1,0 +1,40 @@
+services:
+  candles-xauusd-2003-2026-07:
+    image: sansalfian/geonera-candles-worker:1.0.0-arm64
+    container_name: geonera-candles-xauusd-2003-2026-07
+    hostname: candles-xauusd-2003-2026-07
+    restart: "on-failure:5"
+    pull_policy: always
+    user: "1001:1001"
+    environment:
+      INSTRUMENT: XAUUSD
+      START_MONTH: "2003-05"
+      END_MONTH: "2026-07"
+      BATCH_MONTHS: "6"
+      MAX_THREADS: "2"
+      MAX_MEMORY_USAGE: "4294967296"
+      REPORT_PATH: /data/reports/xauusd-candles-2003-05-to-2026-07.tsv
+      CLICKHOUSE_HOST: geonera-clickhouse
+      CLICKHOUSE_PORT: "9000"
+      CLICKHOUSE_DB: geonera
+      CLICKHOUSE_USER: geonera_admin
+      CLICKHOUSE_PASSWORD_FILE: /run/secrets/clickhouse_password
+      TZ: UTC
+    volumes:
+      - /home/ubuntu/geonera/ingestion/clickhouse_password:/run/secrets/clickhouse_password:ro
+      - /home/ubuntu/geonera/candles-worker/data:/data
+    networks:
+      - geonera
+    cpus: "2.0"
+    mem_limit: 1g
+    stop_grace_period: 5m
+    logging:
+      driver: json-file
+      options:
+        max-size: 20m
+        max-file: "3"
+
+networks:
+  geonera:
+    external: true
+    name: geonera

@@ -1,0 +1,32 @@
+services:
+  candles-xauusd:
+    image: geonera-candles-worker:test
+    container_name: geonera-candles-xauusd-2004-2026-07
+    restart: "no"
+    environment:
+      INSTRUMENT: XAUUSD
+      START_MONTH: "2004-01"
+      END_MONTH: "2026-07"
+      BATCH_MONTHS: "6"
+      MAX_THREADS: "2"
+      MAX_MEMORY_USAGE: "4294967296"
+      REPORT_PATH: /data/reports/xauusd-candles-2004-01-to-2026-07.tsv
+      CLICKHOUSE_HOST: host.docker.internal
+      CLICKHOUSE_PORT: "9001"
+      CLICKHOUSE_DB: geonera
+      CLICKHOUSE_USER: geonera_admin
+      CLICKHOUSE_PASSWORD_FILE: /run/secrets/clickhouse_password
+      TZ: UTC
+    volumes:
+      - ../ingestion/password.txt:/run/secrets/clickhouse_password:ro
+      - ./data:/data
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    cpus: "2.0"
+    mem_limit: 1g
+    stop_grace_period: 5m
+    logging:
+      driver: json-file
+      options:
+        max-size: 20m
+        max-file: "3"
