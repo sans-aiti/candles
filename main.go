@@ -285,11 +285,6 @@ func runBackfill(ctx context.Context, db *sql.DB, cfg Config) error {
 				}
 			}
 		}
-		if err := generateAndValidateWeekly(ctx, db, cfg, batch.Start, batch.EndExclusive); err != nil {
-			return fmt.Errorf("weekly validation for batch %s to %s: %w",
-				batch.Start.Format("2006-01"), batch.EndExclusive.AddDate(0, -1, 0).Format("2006-01"), err)
-		}
-
 		log.Printf(colorGreen+"[BATCH_OK] Start=%s End=%s"+colorReset,
 			batch.Start.Format("2006-01"), batch.EndExclusive.AddDate(0, -1, 0).Format("2006-01"))
 	}
@@ -392,7 +387,10 @@ func processMonth(ctx context.Context, db *sql.DB, cfg Config, timeframes []Time
 	if _, err := db.ExecContext(ctx, m1AggregationQuery, cfg.Instrument, month, endExclusive); err != nil {
 		return MonthResult{}, fmt.Errorf("generate m1 for %s: %w", key, err)
 	}
-	if _, err := db.ExecContext(ctx, higherTimeframeAggregationQuery, cfg.Instrument, month, endExclusive); err != nil {
+	if _, err := db.ExecContext(ctx, higherTimeframeAggregationQuery,
+		cfg.Instrument, month, endExclusive,
+		cfg.Instrument, month, endExclusive,
+	); err != nil {
 		return MonthResult{}, fmt.Errorf("generate higher timeframes for %s: %w", key, err)
 	}
 
@@ -519,49 +517,6 @@ func markMonthCompleted(ctx context.Context, db *sql.DB, instrument string, star
 	return err
 }
 
-func generateAndValidateWeekly(ctx context.Context, db *sql.DB, cfg Config, start, endExclusive time.Time) error {
-	weekStart := startOfWeek(start)
-	weekEnd := startOfWeek(endExclusive.Add(-time.Nanosecond)).AddDate(0, 0, 7)
-	log.Printf(colorCyan+"[W1_START] Start=%s EndExclusive=%s"+colorReset, weekStart.Format("2006-01-02"), weekEnd.Format("2006-01-02"))
-
-	if _, err := db.ExecContext(ctx, weeklyAggregationQuery, cfg.Instrument, weekStart, weekEnd); err != nil {
-		return fmt.Errorf("generate w1: %w", err)
-	}
-
-	var d1Ticks, d1BidVolume, d1AskVolume uint64
-	if err := db.QueryRowContext(ctx, `
-		SELECT sum(tick_count), sum(total_bid_volume), sum(total_ask_volume)
-		FROM geonera.candles FINAL
-		WHERE instrument = ? AND timeframe = 'd1' AND timestamp >= ? AND timestamp < ?
-	`, cfg.Instrument, weekStart, weekEnd).Scan(&d1Ticks, &d1BidVolume, &d1AskVolume); err != nil {
-		return err
-	}
-
-	var rows, unique, ticks, bidVolume, askVolume, invalid uint64
-	if err := db.QueryRowContext(ctx, `
-		SELECT count(), uniqExact(timestamp), sum(tick_count), sum(total_bid_volume), sum(total_ask_volume),
-		       countIf(tick_count = 0 OR low > high OR open < low OR open > high OR close < low OR close > high OR min_spread < 0 OR min_spread > avg_spread OR avg_spread > max_spread)
-		FROM geonera.candles FINAL
-		WHERE instrument = ? AND timeframe = 'w1' AND timestamp >= ? AND timestamp < ?
-	`, cfg.Instrument, weekStart, weekEnd).Scan(&rows, &unique, &ticks, &bidVolume, &askVolume, &invalid); err != nil {
-		return err
-	}
-
-	if rows != unique || ticks != d1Ticks || bidVolume != d1BidVolume || askVolume != d1AskVolume || invalid != 0 {
-		return fmt.Errorf("w1 validation rows=%d unique=%d ticks=%d/%d bid_volume=%d/%d ask_volume=%d/%d invalid=%d",
-			rows, unique, ticks, d1Ticks, bidVolume, d1BidVolume, askVolume, d1AskVolume, invalid)
-	}
-	log.Printf(colorGreen+"[W1_OK] Candles=%d Ticks=%d"+colorReset, rows, ticks)
-	return nil
-}
-
-func startOfWeek(value time.Time) time.Time {
-	value = value.UTC()
-	daysSinceMonday := (int(value.Weekday()) + 6) % 7
-	date := time.Date(value.Year(), value.Month(), value.Day(), 0, 0, 0, 0, time.UTC)
-	return date.AddDate(0, 0, -daysSinceMonday)
-}
-
 type reportWriter struct {
 	file *os.File
 }
@@ -625,8 +580,10 @@ const sourceStatsQuery = `
 
 const m1AggregationQuery = `
 	INSERT INTO geonera.candles (
-	    timestamp, instrument, timeframe, open, high, low, close, tick_count,
-	    min_spread, max_spread, avg_spread, total_bid_volume, total_ask_volume, vwap, version
+	    timestamp, instrument, timeframe, open, high, low, close,
+	    ask_open, ask_high, ask_low, ask_close, tick_count,
+	    min_spread, max_spread, avg_spread, median_spread, stddev_spread,
+	    total_bid_volume, total_ask_volume, vwap, version
 	)
 	SELECT
 	    toStartOfMinute(t.timestamp) AS candle_timestamp,
@@ -636,10 +593,16 @@ const m1AggregationQuery = `
 	    max(t.bid) AS high,
 	    min(t.bid) AS low,
 	    argMax(t.bid, t.timestamp) AS close,
+	    argMin(t.ask, t.timestamp) AS ask_open,
+	    max(t.ask) AS ask_high,
+	    min(t.ask) AS ask_low,
+	    argMax(t.ask, t.timestamp) AS ask_close,
 	    count() AS tick_count,
 	    min(t.ask - t.bid) AS min_spread,
 	    max(t.ask - t.bid) AS max_spread,
 	    sum(toDecimal128(t.ask - t.bid, 5)) / count() AS avg_spread,
+	    quantileExact(0.5)(t.ask - t.bid) AS median_spread,
+	    toDecimal32(stddevPopStable(toFloat64(t.ask - t.bid)), 5) AS stddev_spread,
 	    sum(toUInt64(t.bid_volume)) AS total_bid_volume,
 	    sum(toUInt64(t.ask_volume)) AS total_ask_volume,
 	    if(
@@ -657,39 +620,73 @@ const m1AggregationQuery = `
 
 const higherTimeframeAggregationQuery = `
 	INSERT INTO geonera.candles (
-	    timestamp, instrument, timeframe, open, high, low, close, tick_count,
-	    min_spread, max_spread, avg_spread, total_bid_volume, total_ask_volume, vwap, version
+	    timestamp, instrument, timeframe, open, high, low, close,
+	    ask_open, ask_high, ask_low, ask_close, tick_count,
+	    min_spread, max_spread, avg_spread, median_spread, stddev_spread,
+	    total_bid_volume, total_ask_volume, vwap, version
 	)
+	WITH
+	    active_timeframes AS (
+	        SELECT name, minutes
+	        FROM geonera.timeframes
+	        WHERE is_active = true AND name NOT IN ('m1', 'w1')
+	    ),
+	    candle_rollup AS (
+	        SELECT
+	            toDateTime(intDiv(toUnixTimestamp(c.timestamp), tf.minutes * 60) * (tf.minutes * 60)) AS candle_timestamp,
+	            c.instrument,
+	            tf.name AS timeframe,
+	            argMin(c.open, c.timestamp) AS open,
+	            max(c.high) AS high,
+	            min(c.low) AS low,
+	            argMax(c.close, c.timestamp) AS close,
+	            argMin(c.ask_open, c.timestamp) AS ask_open,
+	            max(c.ask_high) AS ask_high,
+	            min(c.ask_low) AS ask_low,
+	            argMax(c.ask_close, c.timestamp) AS ask_close,
+	            sum(toUInt64(c.tick_count)) AS tick_count,
+	            min(c.min_spread) AS min_spread,
+	            max(c.max_spread) AS max_spread,
+	            sum(toDecimal128(c.avg_spread, 5) * toUInt64(c.tick_count)) / sum(toUInt64(c.tick_count)) AS avg_spread,
+	            sum(c.total_bid_volume) AS total_bid_volume,
+	            sum(c.total_ask_volume) AS total_ask_volume,
+	            if(
+	                sum(c.total_bid_volume + c.total_ask_volume) > 0,
+	                sum(toDecimal128(c.vwap, 5) * (c.total_bid_volume + c.total_ask_volume)) /
+	                    sum(c.total_bid_volume + c.total_ask_volume),
+	                0
+	            ) AS vwap
+	        FROM geonera.candles AS c FINAL
+	        CROSS JOIN active_timeframes AS tf
+	        WHERE c.instrument = ? AND c.timeframe = 'm1' AND c.timestamp >= ? AND c.timestamp < ?
+	        GROUP BY candle_timestamp, c.instrument, tf.name
+	    ),
+	    spread_rollup AS (
+	        SELECT
+	            toDateTime(intDiv(toUnixTimestamp(t.timestamp), tf.minutes * 60) * (tf.minutes * 60)) AS candle_timestamp,
+	            t.instrument,
+	            tf.name AS timeframe,
+	            quantileExact(0.5)(t.ask - t.bid) AS median_spread,
+	            toDecimal32(stddevPopStable(toFloat64(t.ask - t.bid)), 5) AS stddev_spread
+	        FROM geonera.ticks AS t FINAL
+	        CROSS JOIN active_timeframes AS tf
+	        WHERE t.instrument = ? AND t.timestamp >= ? AND t.timestamp < ?
+	        GROUP BY candle_timestamp, t.instrument, tf.name
+	    )
 	SELECT
-	    toDateTime(intDiv(toUnixTimestamp(c.timestamp), tf.minutes * 60) * (tf.minutes * 60)) AS candle_timestamp,
+	    c.candle_timestamp,
 	    c.instrument,
-	    tf.name AS timeframe,
-	    argMin(c.open, c.timestamp) AS open,
-	    max(c.high) AS high,
-	    min(c.low) AS low,
-	    argMax(c.close, c.timestamp) AS close,
-	    sum(toUInt64(c.tick_count)) AS tick_count,
-	    min(c.min_spread) AS min_spread,
-	    max(c.max_spread) AS max_spread,
-	    sum(toDecimal128(c.avg_spread, 5) * toUInt64(c.tick_count)) / sum(toUInt64(c.tick_count)) AS avg_spread,
-	    sum(c.total_bid_volume) AS total_bid_volume,
-	    sum(c.total_ask_volume) AS total_ask_volume,
-	    if(
-	        sum(c.total_bid_volume + c.total_ask_volume) > 0,
-	        sum(toDecimal128(c.vwap, 5) * (c.total_bid_volume + c.total_ask_volume)) /
-	            sum(c.total_bid_volume + c.total_ask_volume),
-	        0
-	    ) AS vwap,
+	    c.timeframe,
+	    c.open, c.high, c.low, c.close,
+	    c.ask_open, c.ask_high, c.ask_low, c.ask_close,
+	    c.tick_count,
+	    c.min_spread, c.max_spread, c.avg_spread,
+	    s.median_spread, s.stddev_spread,
+	    c.total_bid_volume, c.total_ask_volume, c.vwap,
 	    now64(3) AS version
-	FROM geonera.candles AS c FINAL
-	CROSS JOIN (
-	    SELECT name, minutes
-	    FROM geonera.timeframes
-	    WHERE is_active = true AND name NOT IN ('m1', 'w1')
-	) AS tf
-	WHERE c.instrument = ? AND c.timeframe = 'm1' AND c.timestamp >= ? AND c.timestamp < ?
-	GROUP BY candle_timestamp, c.instrument, tf.name
-	ORDER BY candle_timestamp
+	FROM candle_rollup AS c
+	INNER JOIN spread_rollup AS s USING (candle_timestamp, instrument, timeframe)
+	ORDER BY c.candle_timestamp
 `
 
 const candleValidationQuery = `
@@ -703,41 +700,12 @@ const candleValidationQuery = `
 	    countIf(
 	        c.tick_count = 0 OR
 	        c.low > c.high OR c.open < c.low OR c.open > c.high OR c.close < c.low OR c.close > c.high OR
-	        c.min_spread < 0 OR c.min_spread > c.avg_spread OR c.avg_spread > c.max_spread
+	        c.ask_low > c.ask_high OR c.ask_open < c.ask_low OR c.ask_open > c.ask_high OR c.ask_close < c.ask_low OR c.ask_close > c.ask_high OR
+	        c.ask_open < c.open OR c.ask_high < c.high OR c.ask_low < c.low OR c.ask_close < c.close OR
+	        c.min_spread < 0 OR c.min_spread > c.avg_spread OR c.avg_spread > c.max_spread OR
+	        c.median_spread < c.min_spread OR c.median_spread > c.max_spread OR c.stddev_spread < 0
 	    ) AS invalid
 	FROM geonera.candles AS c FINAL
 	WHERE c.instrument = ? AND c.timeframe != 'w1' AND c.timestamp >= ? AND c.timestamp < ?
 	GROUP BY c.timeframe
-`
-
-const weeklyAggregationQuery = `
-	INSERT INTO geonera.candles (
-	    timestamp, instrument, timeframe, open, high, low, close, tick_count,
-	    min_spread, max_spread, avg_spread, total_bid_volume, total_ask_volume, vwap, version
-	)
-	SELECT
-	    toStartOfWeek(c.timestamp, 1) AS candle_timestamp,
-	    c.instrument,
-	    'w1' AS timeframe,
-	    argMin(c.open, c.timestamp) AS open,
-	    max(c.high) AS high,
-	    min(c.low) AS low,
-	    argMax(c.close, c.timestamp) AS close,
-	    sum(toUInt64(c.tick_count)) AS tick_count,
-	    min(c.min_spread) AS min_spread,
-	    max(c.max_spread) AS max_spread,
-	    sum(toDecimal128(c.avg_spread, 5) * toUInt64(c.tick_count)) / sum(toUInt64(c.tick_count)) AS avg_spread,
-	    sum(c.total_bid_volume) AS total_bid_volume,
-	    sum(c.total_ask_volume) AS total_ask_volume,
-	    if(
-	        sum(c.total_bid_volume + c.total_ask_volume) > 0,
-	        sum(toDecimal128(c.vwap, 5) * (c.total_bid_volume + c.total_ask_volume)) /
-	            sum(c.total_bid_volume + c.total_ask_volume),
-	        0
-	    ) AS vwap,
-	    now64(3) AS version
-	FROM geonera.candles AS c FINAL
-	WHERE c.instrument = ? AND c.timeframe = 'd1' AND c.timestamp >= ? AND c.timestamp < ?
-	GROUP BY candle_timestamp, c.instrument
-	ORDER BY candle_timestamp
 `

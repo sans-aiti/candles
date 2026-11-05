@@ -20,15 +20,21 @@ Untuk setiap bulan, worker menjalankan tahapan berikut:
    `completed`.
 2. Memastikan `sum(tick_count)` sama dengan `count(ticks FINAL)` dan
    `uniqExact(timestamp)`, serta tidak ada bid/ask/spread yang invalid.
-3. Membentuk M1 langsung dari `ticks FINAL`.
+3. Membentuk OHLC BID (`open`, `high`, `low`, `close`) dan OHLC ASK
+   (`ask_open`, `ask_high`, `ask_low`, `ask_close`) M1 langsung dari
+   `ticks FINAL`.
 4. Membentuk M2 sampai D1 dari `candles M1 FINAL` agar ticks tidak dibaca ulang
    untuk setiap timeframe.
-5. Memvalidasi jumlah ticks dan total bid/ask volume pada setiap timeframe.
-6. Menulis `candles_status=completed` per hari dan timeframe setelah validasi
+5. Menghitung `median_spread` dan `stddev_spread` dari seluruh tick pada setiap
+   candle. Untuk timeframe di atas M1, statistik ini tetap dihitung dari tick
+   sumber agar bukan median atau deviasi dari ringkasan M1.
+6. Memvalidasi konsistensi OHLC BID/ASK dan statistik spread, jumlah ticks,
+   serta total bid/ask volume pada setiap timeframe.
+7. Menulis `candles_status=completed` per hari dan timeframe setelah validasi
    bulan berhasil.
-7. Setelah seluruh bulan dalam satu batch selesai, membentuk W1 dari D1 dan
-   memvalidasi kembali jumlah ticks serta volume sebelum masuk ke batch
-   semester berikutnya.
+
+Worker tidak membentuk W1. Candle mingguan dapat diturunkan dari D1 secara
+terpisah bila kelak dibutuhkan, tanpa membebani backfill utama M1 sampai D1.
 
 Tabel `ReplacingMergeTree` selalu dibaca memakai `FINAL`. Karena versi baru
 ditulis saat suatu bulan diulang, worker aman dilanjutkan kembali setelah gagal;
@@ -81,5 +87,5 @@ docker logs -f geonera-candles-xauusd-2003-2026-07
 ```
 
 Indikator berhasil adalah `MONTH_OK` untuk setiap bulan, `BATCH_OK` untuk setiap
-semester, `W1_OK`, dan terakhir `RANGE_OK`. Report akhir tersimpan di
+semester, dan terakhir `RANGE_OK`. Report akhir tersimpan di
 `/home/ubuntu/geonera/candles-worker/data/reports/` pada server.

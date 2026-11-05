@@ -65,15 +65,6 @@ func TestBuildMonthlyBatches(t *testing.T) {
 	}
 }
 
-func TestStartOfWeekUsesMondayUTC(t *testing.T) {
-	friday := time.Date(2026, time.July, 31, 14, 30, 0, 0, time.FixedZone("test", 7*60*60))
-	got := startOfWeek(friday)
-	want := time.Date(2026, time.July, 27, 0, 0, 0, 0, time.UTC)
-	if !got.Equal(want) {
-		t.Fatalf("got %s, want %s", got, want)
-	}
-}
-
 func TestValidateTimeframesRequiresUniqueM1(t *testing.T) {
 	if err := validateTimeframes([]Timeframe{{Name: "m1", Minutes: 1}, {Name: "h1", Minutes: 60}}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -92,6 +83,24 @@ func TestMonthFromLegacyDate(t *testing.T) {
 	}
 	if got := monthFromLegacyDate("bad"); got != "" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestAggregationQueriesIncludeAskOHLCAndSpreadDistribution(t *testing.T) {
+	columns := []string{"ask_open", "ask_high", "ask_low", "ask_close", "median_spread", "stddev_spread"}
+	queries := map[string]string{
+		"m1":     m1AggregationQuery,
+		"higher": higherTimeframeAggregationQuery,
+	}
+
+	for name, query := range queries {
+		t.Run(name, func(t *testing.T) {
+			for _, column := range columns {
+				if !strings.Contains(query, column) {
+					t.Errorf("query does not contain %s", column)
+				}
+			}
+		})
 	}
 }
 
@@ -132,18 +141,20 @@ func TestAggregationQueriesExplain(t *testing.T) {
 	}{
 		{name: "source validation", query: sourceStatsQuery, args: []any{onlySupportedInstrument, start, end, onlySupportedInstrument, start, end}},
 		{name: "m1", query: m1AggregationQuery, args: []any{onlySupportedInstrument, start, end}},
-		{name: "higher", query: higherTimeframeAggregationQuery, args: []any{onlySupportedInstrument, start, end}},
+		{name: "higher", query: higherTimeframeAggregationQuery, args: []any{onlySupportedInstrument, start, end, onlySupportedInstrument, start, end}},
 		{name: "candle validation", query: candleValidationQuery, args: []any{onlySupportedInstrument, start, end}},
-		{name: "weekly", query: weeklyAggregationQuery, args: []any{onlySupportedInstrument, start, end}},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			selectIndex := strings.Index(test.query, "\n\tSELECT\n")
-			if selectIndex < 0 {
-				t.Fatal("query has no SELECT body")
+			bodyIndex := strings.Index(test.query, "\n\tWITH\n")
+			if bodyIndex < 0 {
+				bodyIndex = strings.Index(test.query, "\n\tSELECT\n")
 			}
-			selectQuery := test.query[selectIndex+1:]
+			if bodyIndex < 0 {
+				t.Fatal("query has no WITH or SELECT body")
+			}
+			selectQuery := test.query[bodyIndex+1:]
 			rows, err := db.QueryContext(context.Background(), "EXPLAIN PLAN "+selectQuery, test.args...)
 			if err != nil {
 				t.Fatal(err)

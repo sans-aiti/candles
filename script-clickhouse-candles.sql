@@ -46,11 +46,17 @@ CREATE TABLE IF NOT EXISTS geonera.candles
     `high`  Decimal32(5) CODEC(Delta(8), ZSTD(3)),
     `low`   Decimal32(5) CODEC(Delta(8), ZSTD(3)),
     `close` Decimal32(5) CODEC(Delta(8), ZSTD(3)),
+    `ask_open`  Decimal32(5) CODEC(Delta(8), ZSTD(3)),
+    `ask_high`  Decimal32(5) CODEC(Delta(8), ZSTD(3)),
+    `ask_low`   Decimal32(5) CODEC(Delta(8), ZSTD(3)),
+    `ask_close` Decimal32(5) CODEC(Delta(8), ZSTD(3)),
 
     `tick_count`       UInt32 CODEC(T64, ZSTD(3)),
     `min_spread`       Decimal32(5) CODEC(Delta(8), ZSTD(3)),
     `max_spread`       Decimal32(5) CODEC(Delta(8), ZSTD(3)),
     `avg_spread`       Decimal32(5) CODEC(Delta(8), ZSTD(3)),
+    `median_spread`    Decimal32(5) CODEC(Delta(8), ZSTD(3)),
+    `stddev_spread`    Decimal32(5) CODEC(Delta(8), ZSTD(3)),
     `total_bid_volume` UInt64 CODEC(T64, ZSTD(3)),
     `total_ask_volume` UInt64 CODEC(T64, ZSTD(3)),
 
